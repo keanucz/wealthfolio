@@ -40,6 +40,34 @@ struct LockRecord {
     recovery_hash: Option<String>,
     failures: u32,
     next_attempt: u64,
+    // This record already rotates on password change, removal and recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    android_unlock: Option<AndroidBinding>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AndroidBinding {
+    key: Uuid,
+    wrapped: String,
+    digest: [u8; 32],
+}
+
+#[cfg(any(target_os = "android", test))]
+mod biometric;
+#[cfg(target_os = "android")]
+pub use biometric::PendingBiometric;
+
+impl LockRecord {
+    fn check_cooldown(&self) -> ProfileResult<u64> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if now < self.next_attempt {
+            return Err(ProfileError::Cooldown(self.next_attempt - now));
+        }
+        Ok(now)
+    }
 }
 
 pub struct ProfileRegistry {
@@ -778,16 +806,20 @@ impl ProfileRegistry {
         record: &mut LockRecord,
         proof: Option<&str>,
     ) -> ProfileResult<()> {
+        self.verify_record_inner(profile, record, proof, true)
+    }
+
+    fn verify_record_inner(
+        &self,
+        profile: &Profile,
+        record: &mut LockRecord,
+        proof: Option<&str>,
+        allow_recovery: bool,
+    ) -> ProfileResult<()> {
         let Some(verifier) = record.verifier.as_ref() else {
             return Ok(());
         };
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        if now < record.next_attempt {
-            return Err(ProfileError::Cooldown(record.next_attempt - now));
-        }
+        let now = record.check_cooldown()?;
         let proof = proof
             .filter(|p| !p.is_empty())
             .ok_or(ProfileError::Locked)?;
@@ -803,7 +835,8 @@ impl ProfileRegistry {
             .flat_map(char::to_uppercase)
             .collect();
         let recovery = recovery_hash(&normalized);
-        let recovery_matches = normalized.len() == 32
+        let recovery_matches = allow_recovery
+            && normalized.len() == 32
             && record
                 .recovery_hash
                 .as_ref()
@@ -1542,6 +1575,113 @@ mod tests {
         let registry =
             ProfileRegistry::open(dir.path().into(), dir.path().join("old.db"), store).unwrap();
         assert_eq!(registry.default_id().unwrap(), id);
+    }
+
+    #[test]
+    fn android_biometric_unlock_is_profile_bound_and_password_rotation_revokes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Secrets::default());
+        let open = || {
+            ProfileRegistry::open(dir.path().into(), dir.path().join("db"), store.clone()).unwrap()
+        };
+        let registry = open();
+        let a = registry.default_id().unwrap();
+        let b = registry.create("Other", DEFAULT_PROFILE_AVATAR).unwrap().id;
+        assert!(registry.prepare_biometric(a, "anything").is_err());
+        let recovery = registry
+            .set_password(a, None, Some("alpha"))
+            .unwrap()
+            .unwrap();
+        registry.set_password(b, None, Some("bravo")).unwrap();
+        assert_eq!(registry.android_binding(a).unwrap(), None);
+        assert!(registry.prepare_biometric(a, &recovery).is_err());
+        assert!(registry.prepare_biometric(a, "incorrect").is_err());
+        // Closing the system sheet before it finishes never enables the feature.
+        drop(registry.prepare_biometric(a, "alpha").unwrap());
+        assert_eq!(registry.android_binding(a).unwrap(), None);
+        let pending = registry.prepare_biometric(a, "alpha").unwrap();
+        let key = pending.key();
+        let proof = pending.value().to_owned();
+        assert!(registry
+            .save_biometric(pending, "sealed-sample".into())
+            .unwrap()
+            .is_none());
+        assert!(store
+            .0
+            .lock()
+            .unwrap()
+            .values()
+            .all(|s| !s.contains(&proof)));
+        assert!(registry.verify(a, Some(&proof)).is_err());
+        assert!(registry.verify_biometric(b, key, &proof).is_err());
+        assert!(registry
+            .verify_biometric(a, Uuid::new_v4(), &proof)
+            .is_err());
+        assert!(registry.verify_biometric(a, key, &"0".repeat(64)).is_err());
+        drop(registry);
+        let registry = open();
+        assert_eq!(
+            registry.android_binding(a).unwrap(),
+            Some((key, "sealed-sample".into()))
+        );
+        registry.verify_biometric(a, key, &proof).unwrap();
+        let stale = registry.prepare_biometric(a, "alpha").unwrap();
+        registry
+            .set_password(a, Some(&recovery), Some("charlie"))
+            .unwrap();
+        assert!(registry.save_biometric(stale, "late".into()).is_err());
+        assert_eq!(registry.android_binding(a).unwrap(), None);
+        assert!(registry.verify_biometric(a, key, &proof).is_err());
+        assert!(registry.verify(a, Some("charlie")).unwrap());
+        assert!(registry.verify(b, Some("bravo")).unwrap());
+    }
+
+    #[test]
+    fn android_biometric_replacement_disabling_and_cooldown() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = ProfileRegistry::open(
+            dir.path().into(),
+            dir.path().join("db"),
+            Arc::new(Secrets::default()),
+        )
+        .unwrap();
+        let id = registry.default_id().unwrap();
+        registry
+            .set_password(id, None, Some("a dummy phrase"))
+            .unwrap();
+        let prepare = || registry.prepare_biometric(id, "a dummy phrase").unwrap();
+        let a = prepare();
+        let cancelled = prepare();
+        let old = (a.key(), a.value().to_owned());
+        registry.save_biometric(a, "first".into()).unwrap();
+        assert!(registry
+            .save_biometric(cancelled, "out-of-order".into())
+            .is_err());
+        let b = prepare();
+        let next = (b.key(), b.value().to_owned());
+        assert_eq!(
+            registry.save_biometric(b, "second".into()).unwrap(),
+            Some(old.0)
+        );
+        assert!(registry.verify_biometric(id, old.0, &old.1).is_err());
+        registry.verify_biometric(id, next.0, &next.1).unwrap();
+        assert!(registry.remove_biometric(id, "wrong").is_err());
+        assert_eq!(
+            registry.remove_biometric(id, "a dummy phrase").unwrap(),
+            Some(next.0)
+        );
+        assert!(registry.verify_biometric(id, next.0, &next.1).is_err());
+        assert!(registry.verify(id, Some("a dummy phrase")).unwrap());
+        let c = prepare();
+        let current = (c.key(), c.value().to_owned());
+        registry.save_biometric(c, "third".into()).unwrap();
+        for _ in 0..5 {
+            assert!(registry.verify(id, Some("wrong")).is_err());
+        }
+        assert!(matches!(
+            registry.verify_biometric(id, current.0, &current.1),
+            Err(ProfileError::Cooldown(_))
+        ));
     }
 
     #[test]

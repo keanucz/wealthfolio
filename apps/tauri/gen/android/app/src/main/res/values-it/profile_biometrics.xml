@@ -1,0 +1,4 @@
+<resources>
+    <string name="profile_biometric_enable">Attiva la biometria per questo profilo</string>
+    <string name="profile_biometric_open">Sblocca il profilo locale</string>
+</resources>

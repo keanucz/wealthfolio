@@ -1,0 +1,4 @@
+<resources>
+    <string name="profile_biometric_enable">このプロフィールの生体認証を有効にする</string>
+    <string name="profile_biometric_open">ローカルプロフィールのロックを解除</string>
+</resources>

@@ -1,4 +1,4 @@
 <resources>
-    <string name="app_name">Wealthfolio</string>
-    <string name="main_activity_title">Wealthfolio</string>
+    <string name="app_name" translatable="false">Wealthfolio</string>
+    <string name="main_activity_title" translatable="false">Wealthfolio</string>
 </resources>

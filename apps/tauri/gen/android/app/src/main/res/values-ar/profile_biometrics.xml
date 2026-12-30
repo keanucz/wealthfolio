@@ -1,0 +1,4 @@
+<resources>
+    <string name="profile_biometric_enable">تفعيل الفتح بالقياسات الحيوية لهذا الملف الشخصي</string>
+    <string name="profile_biometric_open">فتح قفل الملف الشخصي المحلي</string>
+</resources>

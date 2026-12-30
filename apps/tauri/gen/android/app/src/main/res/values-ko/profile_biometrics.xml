@@ -1,0 +1,4 @@
+<resources>
+    <string name="profile_biometric_enable">이 프로필에 생체 인증 사용</string>
+    <string name="profile_biometric_open">로컬 프로필 잠금 해제</string>
+</resources>

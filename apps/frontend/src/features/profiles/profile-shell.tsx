@@ -3,6 +3,7 @@ import { DATABASE_STATE_CHANGED } from "../../adapters/tauri/events";
 import { nativeTouches } from "../../adapters/tauri/native-navigation";
 import { profileErrorCode, profileErrorMessage } from "./error-messages";
 import { clearProfilePreferences } from "@/hooks/use-persistent-state";
+import { AndroidBiometrics, type BiometricAction } from "./android-biometrics";
 import { DeleteProfileDialog } from "./delete-profile-dialog";
 import { StartupScreen } from "@/components/startup-screen";
 import { reloadApplication } from "@/lib/reload-application";
@@ -399,7 +400,12 @@ export function ProfileShell({ children }: { children: ReactNode }) {
       void run(() => unlock(profile.id, ""));
     }
   }
-  async function unlock(id: string, unlockProof = password, createdProfile?: ProfileSummary) {
+  async function unlock(
+    id: string,
+    unlockProof = password,
+    createdProfile?: ProfileSummary,
+    action?: BiometricAction,
+  ) {
     const target =
       createdProfile ?? (selected?.id === id ? selected : state?.profiles.find((p) => p.id === id));
     if (target) setSelected(target);
@@ -407,13 +413,25 @@ export function ProfileShell({ children }: { children: ReactNode }) {
     if (mode !== "create" && !reducedMotion)
       await new Promise((resolve) => setTimeout(resolve, PROFILE_SELECTION_MS));
     try {
-      await profileCommand<ProfileSession>("unlock_profile", {
-        profileId: id,
-        proof: unlockProof || null,
-      });
+      if (action) {
+        setPassword("");
+        await profileCommand<ProfileSession>("unlock_android_profile", {
+          profileId: id,
+          action,
+          ...(action === "unlock" ? {} : { proof: unlockProof }),
+        });
+      } else {
+        await profileCommand<ProfileSession>("unlock_profile", {
+          profileId: id,
+          proof: unlockProof || null,
+        });
+      }
     } catch (error) {
       // The stored lock is authoritative; a migrated registry may have an old hint.
       const invalidPassword = String(error).includes("PROFILE_PASSWORD_INVALID");
+      if (action && !invalidPassword && !String(error).includes("PROFILE_COOLDOWN")) {
+        throw new Error("PROFILE_BIOMETRIC_UNAVAILABLE");
+      }
       if (target && (String(error).includes("PROFILE_LOCKED") || invalidPassword)) {
         setSelected({ ...target, lockEnabled: true });
         setState((current) =>
@@ -1047,13 +1065,25 @@ export function ProfileShell({ children }: { children: ReactNode }) {
                   placeholder={t("profiles.enterPassword")}
                   className={`h-11 rounded-full border-white/40 bg-white/30 ps-10 text-center backdrop-blur-md dark:border-white/10 dark:bg-white/5 ${passwordInvalid ? "profile-password-invalid" : ""}`}
                   autoComplete="current-password"
-                  autoFocus
+                  autoFocus={isWeb || !("WealthfolioAndroid" in window)}
                   required
                   disabled={busy}
                 />
                 <Button disabled={busy} type="submit" className="w-full">
                   {t("profiles.unlock")}
                 </Button>
+                {!isWeb && (
+                  <AndroidBiometrics
+                    profileId={selected.id}
+                    busy={busy}
+                    hasPassword={password.length > 0}
+                    onAction={(action) =>
+                      void run(() =>
+                        unlock(selected.id, action === "unlock" ? "" : password, undefined, action),
+                      )
+                    }
+                  />
+                )}
                 {passwordInvalid && (
                   <span
                     id="profile-password-error"

@@ -1,0 +1,4 @@
+<resources>
+    <string name="profile_biometric_enable">Enable biometric unlock for this profile</string>
+    <string name="profile_biometric_open">Unlock your local profile</string>
+</resources>

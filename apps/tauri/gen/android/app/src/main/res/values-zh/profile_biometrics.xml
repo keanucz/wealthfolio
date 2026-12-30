@@ -1,0 +1,4 @@
+<resources>
+    <string name="profile_biometric_enable">为此个人资料启用生物识别解锁</string>
+    <string name="profile_biometric_open">解锁本地个人资料</string>
+</resources>

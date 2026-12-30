@@ -13,6 +13,15 @@ use wealthfolio_core::profiles::{ProfileError, ProfileRegistry, ProfileSession, 
 use wealthfolio_storage_sqlite::sync::ProfileSyncState;
 use zeroize::Zeroizing;
 
+#[cfg(target_os = "android")]
+pub mod android;
+
+enum UnlockMethod {
+    Password(Option<String>),
+    #[cfg(target_os = "android")]
+    Android(android::Action, Option<String>),
+}
+
 pub const NATIVE_OWNER: &str = "main";
 pub const PROFILE_CHANGED: &str = "profile-session-changed";
 const CONNECT_TRANSITION_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
@@ -279,23 +288,45 @@ impl NativeProfiles {
         id: Uuid,
         proof: Option<String>,
     ) -> Result<ProfileSession, String> {
+        self.unlock_with(handle, id, UnlockMethod::Password(proof))
+            .await
+    }
+
+    async fn unlock_with(
+        &self,
+        handle: &AppHandle,
+        id: Uuid,
+        method: UnlockMethod,
+    ) -> Result<ProfileSession, String> {
         let epoch = self.lock_epoch.load(Ordering::SeqCst);
         let mut profile_sync_states = self.lifecycle.lock().await;
         *self.auto_open_error()? = None;
-        let registry = self.registry.clone();
-        let protected = tauri::async_runtime::spawn_blocking(move || {
-            let proof = proof.map(Zeroizing::new);
-            registry.verify(id, proof.as_deref().map(String::as_str))
-        })
-        .await
-        .map_err(|error| {
-            log::error!(
-                "Profile verification task failed (panic={})",
-                matches!(error, tauri::Error::JoinError(ref join) if join.is_panic())
-            );
-            "Profile verification failed.".to_string()
-        })?
-        .map_err(|e| e.to_string())?;
+        let protected = match method {
+            UnlockMethod::Password(proof) => {
+                let registry = self.registry.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let proof = proof.map(Zeroizing::new);
+                    registry.verify(id, proof.as_deref().map(String::as_str))
+                })
+                .await
+                .map_err(|error| {
+                    log::error!(
+                        "Profile verification task failed (panic={})",
+                        matches!(error, tauri::Error::JoinError(ref join) if join.is_panic())
+                    );
+                    "Profile verification failed.".to_string()
+                })?
+                .map_err(|e| e.to_string())?
+            }
+            #[cfg(target_os = "android")]
+            UnlockMethod::Android(action, proof) => {
+                android::authenticate(self, handle, id, epoch, action, proof).await?;
+                true
+            }
+        };
+        if epoch != self.lock_epoch.load(Ordering::SeqCst) {
+            return Err(ProfileError::Locked.to_string());
+        }
         self.registry
             .sessions
             .revoke(NATIVE_OWNER)
@@ -527,12 +558,16 @@ pub async fn delete_profile(
                 return Err(ProfileError::Stale.to_string());
             }
             let registry = state.registry.clone();
+            #[cfg(target_os = "android")]
+            let old_key = android::binding(registry.clone(), profile_id).await;
             tauri::async_runtime::spawn_blocking(move || {
                 registry.begin_delete(profile_id, &confirmation, proof.as_deref())
             })
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
+            #[cfg(target_os = "android")]
+            android::forget(&handle, old_key).await;
         }
         if let Some(runtime) = state.active()? {
             if runtime.profile_id == profile_id {
@@ -676,6 +711,8 @@ pub async fn set_profile_password(
 ) -> Result<Option<String>, String> {
     let registry = handle.state::<NativeProfiles>().registry.clone();
     let id = state.profile_id;
+    #[cfg(target_os = "android")]
+    let old_key = android::binding(registry.clone(), id).await;
     let result = tauri::async_runtime::spawn_blocking(move || {
         let proof = proof.map(Zeroizing::new);
         let password = password.map(Zeroizing::new);
@@ -694,6 +731,8 @@ pub async fn set_profile_password(
         "Profile password update failed.".to_string()
     })?
     .map_err(|e| e.to_string())?;
+    #[cfg(target_os = "android")]
+    android::forget(&handle, old_key).await;
     drop(state);
     let _ = handle.state::<NativeProfiles>().lock(&handle).await;
     Ok(result)
@@ -710,6 +749,8 @@ pub async fn recover_profile_password(
     // Recovery is an authentication operation; initial setup still requires an
     // admitted session and cannot be reached through this unauthenticated route.
     let registry = state.registry.clone();
+    #[cfg(target_os = "android")]
+    let old_key = android::binding(registry.clone(), profile_id).await;
     let result = tauri::async_runtime::spawn_blocking(move || {
         let recovery = Zeroizing::new(recovery_code);
         let password = Zeroizing::new(password);
@@ -728,6 +769,8 @@ pub async fn recover_profile_password(
         "Profile recovery failed.".to_string()
     })?
     .map_err(|e| e.to_string())?;
+    #[cfg(target_os = "android")]
+    android::forget(&handle, old_key).await;
     let _ = state.lock(&handle).await;
     result.ok_or_else(|| "Profile recovery failed.".into())
 }

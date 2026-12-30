@@ -232,6 +232,9 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_deep_link::init());
 
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(profiles::android::plugin());
+
     #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_window_state::Builder::default().build());
 
@@ -321,6 +324,10 @@ pub fn run() {
             profiles::create_profile,
             profiles::delete_profile,
             profiles::unlock_profile,
+            #[cfg(target_os = "android")]
+            profiles::android::android_biometric_status,
+            #[cfg(target_os = "android")]
+            profiles::android::unlock_android_profile,
             profiles::lock_profile,
             profiles::profile_activity,
             profiles::update_profile,

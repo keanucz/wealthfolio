@@ -1,0 +1,4 @@
+<resources>
+    <string name="profile_biometric_enable">為此個人檔案啟用生物辨識解鎖</string>
+    <string name="profile_biometric_open">解鎖本機個人檔案</string>
+</resources>

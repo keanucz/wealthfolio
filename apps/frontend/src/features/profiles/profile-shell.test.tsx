@@ -18,6 +18,7 @@ import {
 } from "@/addons/addon-redirect-flow";
 const mocks = vi.hoisted(() => ({
   isWeb: true,
+  android: false,
   changed: () => {},
   ready: () => {},
   databaseChanged: () => {},
@@ -25,6 +26,9 @@ const mocks = vi.hoisted(() => ({
   admitted: vi.fn(() => true),
   reload: vi.fn(),
   listen: vi.fn(async () => async () => {}),
+}));
+vi.mock("@/hooks/use-platform", () => ({
+  usePlatform: () => ({ isAndroid: mocks.android, isTauri: !mocks.isWeb, isWeb: mocks.isWeb }),
 }));
 vi.mock("@/lib/reload-application", () => ({ reloadApplication: mocks.reload }));
 vi.mock("@/adapters", () => ({
@@ -98,6 +102,7 @@ beforeEach(() => {
   );
   vi.clearAllMocks();
   mocks.isWeb = true;
+  mocks.android = false;
   mocks.command.mockResolvedValue(unlocked);
 });
 it.each(["Lock Wealthfolio", "Switch profile"])(
@@ -1537,4 +1542,124 @@ it("does not send state requests when going offline or receiving an offline stre
   } finally {
     vi.restoreAllMocks();
   }
+});
+
+function biometricProfile(enrolled: boolean, ready = enrolled, available = true) {
+  mocks.android = true;
+  mocks.isWeb = false;
+  const locked = { ...unlocked, profiles: [{ ...profile, lockEnabled: true }], session: null };
+  mocks.command.mockImplementation((command: string) => {
+    if (command === "android_biometric_status")
+      return Promise.resolve({ available, enrolled, ready });
+    if (command === "unlock_android_profile")
+      return Promise.reject(new Error("Biometric unlock unavailable"));
+    return Promise.resolve(locked);
+  });
+}
+
+it("does not pass a typed password to the biometric prompt and keeps cancellation locked", async () => {
+  biometricProfile(true);
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: "Personal" }));
+  const biometric = await screen.findByRole("button", { name: "Unlock with biometrics" });
+  const input = screen.getByLabelText("Password");
+  fireEvent.change(input, { target: { value: "test-only" } });
+  fireEvent.click(biometric);
+  expect(await screen.findByText(/Profile still locked/)).toBeInTheDocument();
+  expect(mocks.command).toHaveBeenCalledWith("unlock_android_profile", {
+    profileId: "a",
+    action: "unlock",
+  });
+  expect(mocks.reload).not.toHaveBeenCalled();
+  expect(screen.queryByText("Private portfolio")).not.toBeInTheDocument();
+  expect(input).toHaveValue("");
+  expect(input).toBeEnabled();
+  fireEvent.change(input, { target: { value: "correct-dummy" } });
+  fireEvent.click(screen.getByRole("button", { name: "Unlock" }));
+  await waitFor(() =>
+    expect(mocks.command).toHaveBeenCalledWith("unlock_profile", {
+      profileId: "a",
+      proof: "correct-dummy",
+    }),
+  );
+  await waitFor(() => expect(mocks.reload).toHaveBeenCalledOnce());
+});
+
+it.each(["enable", "disable"] as const)(
+  "requires the entered password to %s biometrics",
+  async (action) => {
+    biometricProfile(action === "disable");
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Personal" }));
+    const name = action === "enable" ? "Enable biometric unlock" : "Disable biometric unlock";
+    if (action === "enable") expect(await screen.findByRole("button", { name })).toBeDisabled();
+    else expect(screen.queryByRole("button", { name })).toBeNull();
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "dummy-only" } });
+    fireEvent.click(await screen.findByRole("button", { name }));
+    await waitFor(() =>
+      expect(mocks.command).toHaveBeenCalledWith("unlock_android_profile", {
+        profileId: "a",
+        action,
+        proof: "dummy-only",
+      }),
+    );
+    expect(mocks.reload).not.toHaveBeenCalled();
+  },
+);
+
+it("offers password recovery and re-enrolment after the device key changes", async () => {
+  biometricProfile(true, false);
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: "Personal" }));
+  expect(await screen.findByRole("button", { name: "Enable biometric unlock" })).toBeDisabled();
+  expect(screen.queryByRole("button", { name: "Unlock with biometrics" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Forgot password?" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Unlock" })).toBeEnabled();
+});
+
+it.each([true, false])("keeps biometric IPC off unsupported platforms (web=%s)", async (web) => {
+  biometricProfile(true);
+  mocks.isWeb = web;
+  mocks.android = web;
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: "Personal" }));
+  expect(await screen.findByLabelText("Password")).toBeEnabled();
+  expect(mocks.command).not.toHaveBeenCalledWith("android_biometric_status", expect.anything());
+  expect(screen.queryByRole("button", { name: "Unlock with biometrics" })).toBeNull();
+});
+
+it("opens a fresh profile session only after the native biometric command succeeds", async () => {
+  biometricProfile(true);
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: "Personal" }));
+  const button = await screen.findByRole("button", { name: "Unlock with biometrics" });
+  const pending = deferred<void>();
+  mocks.command.mockImplementation((command: string) =>
+    command === "unlock_android_profile"
+      ? pending.promise
+      : Promise.reject(new Error("unexpected")),
+  );
+  fireEvent.click(button);
+  await waitFor(() =>
+    expect(mocks.command).toHaveBeenCalledWith("unlock_android_profile", {
+      profileId: "a",
+      action: "unlock",
+    }),
+  );
+  expect(button).toBeDisabled();
+  expect(mocks.reload).not.toHaveBeenCalled();
+  await act(async () => pending.resolve());
+  expect(mocks.reload).toHaveBeenCalledOnce();
+  expect(mocks.command).not.toHaveBeenCalledWith("unlock_profile", expect.anything());
+});
+
+it("keeps password unlock available without enrolled device biometrics", async () => {
+  biometricProfile(false, false, false);
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: "Personal" }));
+  await waitFor(() =>
+    expect(mocks.command).toHaveBeenCalledWith("android_biometric_status", { profileId: "a" }),
+  );
+  expect(screen.queryByRole("button", { name: /biometric/i })).toBeNull();
+  expect(screen.getByRole("button", { name: "Unlock" })).toBeEnabled();
 });

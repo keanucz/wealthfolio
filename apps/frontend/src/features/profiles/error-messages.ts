@@ -21,6 +21,8 @@ export function profileErrorMessage(error: unknown, t: TFunction<"common">): str
         ? t("profiles.errors.cooldown", { count: Number(seconds) })
         : t("profiles.errors.cooldownUnknown");
     }
+    case "PROFILE_BIOMETRIC_UNAVAILABLE":
+      return t("profiles.biometricUnavailable");
     case "PROFILE_CONNECTION_FAILED":
       return t("profiles.errors.connectionFailed");
     case "PROFILE_AUTH_REQUIRED":

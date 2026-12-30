@@ -4,6 +4,8 @@
 mod registry;
 mod sessions;
 
+#[cfg(target_os = "android")]
+pub use registry::PendingBiometric;
 pub use registry::ProfileRegistry;
 pub use sessions::{ProfileSession, ProfileSessions, PROFILE_IDLE_TIMEOUT};
 
